@@ -1,5 +1,6 @@
 /* quirc - QR-code recognition library
  * Copyright (C) 2010-2012 Daniel Beer <dlbeer@gmail.com>
+ * ESP32 FreeRTOS yield added to prevent task watchdog triggering on large images.
  *
  * Permission to use, copy, modify, and/or distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -24,6 +25,17 @@
 #include <math.h>
 #endif // QUIRC_USE_TGMATH
 #include "quirc_internal.h"
+
+/* Yield to other tasks each pass so IDLE can reset the task watchdog.
+ * taskYIELD() is not enough (IDLE has lower priority); vTaskDelay(1) blocks
+ * CameraTask for one tick, guaranteeing IDLE0 runs and resets the TWDT. */
+#if defined(ESP_PLATFORM)
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#define QUIRC_YIELD() vTaskDelay(pdMS_TO_TICKS(1))
+#else
+#define QUIRC_YIELD() do {} while (0)
+#endif
 
 /************************************************************************
  * Linear algebra routines
@@ -816,8 +828,9 @@ static void jiggle_perspective(struct quirc *q, int index)
 	for (i = 0; i < 8; i++)
 		adjustments[i] = qr->c[i] * (quirc_float_t)0.02;
 
-	for (pass = 0; pass < 5; pass++) {
+	for (pass = 0; pass < 2; pass++) { /* 2 passes sufficient; more gives diminishing returns on ESP32-S3 */
 		for (i = 0; i < 16; i++) {
+			QUIRC_YIELD(); /* yield every iteration so IDLE resets TWDT (~1ms per call) */
 			int j = i >> 1;
 			int test;
 			quirc_float_t old = qr->c[j];
