@@ -18,6 +18,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include "esp_heap_caps.h"
 
 #define MAX_POLY       64
 
@@ -884,7 +885,7 @@ quirc_decode_error_t quirc_decode(const struct quirc_code *code,
 				  struct quirc_data *data)
 {
 	quirc_decode_error_t err;
-	struct datastream ds;
+	struct datastream *ds;
 
 	if (code->size > QUIRC_MAX_GRID_SIZE)
 		return QUIRC_ERROR_INVALID_GRID_SIZE;
@@ -893,7 +894,6 @@ quirc_decode_error_t quirc_decode(const struct quirc_code *code,
 		return QUIRC_ERROR_INVALID_GRID_SIZE;
 
 	memset(data, 0, sizeof(*data));
-	memset(&ds, 0, sizeof(ds));
 
 	data->version = (code->size - 17) / 4;
 
@@ -909,23 +909,31 @@ quirc_decode_error_t quirc_decode(const struct quirc_code *code,
 		return err;
 
 	/*
-	 * Borrow data->payload to store the raw bits.
-	 * It's only used during read_data + coddestream_ecc below.
+	 * Heap-allocate datastream to avoid placing its 8896-byte payload
+	 * buffer (QUIRC_MAX_PAYLOAD) on the stack.  Without this, quirc_decode
+	 * consumed ~9312 bytes of stack, overflowing the camera task.
 	 *
-	 * This trick saves the size of struct datastream, which we allocate
-	 * on the stack.
+	 * Borrow data->payload for the raw bit-stream (see original comment);
+	 * ds->data holds the ECC-corrected codewords.
 	 */
+	/* Allocate from PSRAM to avoid consuming internal RAM. */
+	ds = heap_caps_calloc(1, sizeof(*ds), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!ds)
+		return QUIRC_ERROR_DATA_OVERFLOW;
 
-	ds.raw = data->payload;
+	ds->raw = data->payload;
 
-	read_data(code, data, &ds);
-	err = codestream_ecc(data, &ds);
-	if (err)
+	read_data(code, data, ds);
+	err = codestream_ecc(data, ds);
+	if (err) {
+		free(ds);
 		return err;
+	}
 
-	ds.raw = NULL; /* We've done with this buffer. */
+	ds->raw = NULL; /* We've done with this buffer. */
 
-	err = decode_payload(data, &ds);
+	err = decode_payload(data, ds);
+	free(ds);
 	if (err)
 		return err;
 
@@ -934,15 +942,19 @@ quirc_decode_error_t quirc_decode(const struct quirc_code *code,
 
 void quirc_flip(struct quirc_code *code)
 {
-	struct quirc_code flipped = {0};
+	/* Allocate from PSRAM to avoid consuming internal RAM. */
+	struct quirc_code *flipped = heap_caps_calloc(1, sizeof(*flipped), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!flipped)
+		return;
 	unsigned int offset = 0;
 	for (int y = 0; y < code->size; y++) {
 		for (int x = 0; x < code->size; x++) {
 			if (grid_bit(code, y, x)) {
-				flipped.cell_bitmap[offset >> 3u] |= (1u << (offset & 7u));
+				flipped->cell_bitmap[offset >> 3u] |= (1u << (offset & 7u));
 			}
-			offset++;
+			offset++;  
 		}
 	}
-	memcpy(&code->cell_bitmap, &flipped.cell_bitmap, sizeof(flipped.cell_bitmap));
+	memcpy(&code->cell_bitmap, &flipped->cell_bitmap, sizeof(flipped->cell_bitmap));
+	free(flipped);
 }
